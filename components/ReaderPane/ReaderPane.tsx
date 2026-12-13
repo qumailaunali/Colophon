@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -141,7 +142,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(function
     }
   };
 
-  const { pageWidth, pageCount, getSentencePage } = usePagination(
+  const { pageWidth, pageCount, viewportSize, getSentencePage } = usePagination(
     viewportRef,
     columnsRef,
     `${contentKey}:${fontFamily}:${fontSize}:${lineSpacing}`
@@ -182,6 +183,94 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(function
     },
     [onPageChange]
   );
+
+  /** First sentence that starts on the current page (the reading anchor). */
+  const firstSentenceOnCurrentPage = useCallback((): number | null => {
+    const columns = columnsRef.current;
+    if (!columns || pageWidth === 0) return null;
+    const els = columns.querySelectorAll<HTMLElement>("[data-sentence-index]");
+    let lastBeforePage: number | null = null;
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const page = Math.floor(el.offsetLeft / pageWidth);
+      const index = Number(el.getAttribute("data-sentence-index"));
+      if (page === currentPageRef.current) return index;
+      if (page < currentPageRef.current) lastBeforePage = index;
+      else break;
+    }
+    // Page is entirely the continuation of one long sentence.
+    return lastBeforePage;
+  }, [pageWidth]);
+
+  // Keep the reader's place across re-pagination. Fullscreen, rotation,
+  // window resize and font changes all change how much text fits on a
+  // page, so the same page *number* afterwards holds different text.
+  // Anchor instead to the first sentence on the current page: capture it
+  // on every page turn (while the layout is stable — by the time a resize
+  // is observed, the new layout is already in place), and when the layout
+  // changes, jump to whichever page that sentence landed on.
+  const anchorRef = useRef<{ sentence: number; contentKey: string } | null>(null);
+  const prevLayoutRef = useRef<{ width: number; height: number; fontKey: string } | null>(null);
+  const skipNextAnchorCaptureRef = useRef(false);
+  const fontKey = `${fontFamily}:${fontSize}:${lineSpacing}`;
+
+  useLayoutEffect(() => {
+    if (pageWidth === 0 || viewportSize.width === 0) return;
+    const layout = { width: viewportSize.width, height: viewportSize.height, fontKey };
+    const prev = prevLayoutRef.current;
+    prevLayoutRef.current = layout;
+    const layoutChanged =
+      prev !== null &&
+      (prev.width !== layout.width || prev.height !== layout.height || prev.fontKey !== layout.fontKey);
+    const anchor = anchorRef.current;
+
+    if (layoutChanged && anchor && anchor.contentKey === contentKey) {
+      // No upper clamp against pageCountRef: it still holds the pre-resize
+      // count in this commit. The sentence exists in the new layout, so
+      // its page is inherently in range.
+      const restored = Math.max(0, getSentencePage(anchor.sentence));
+      if (restored !== currentPageRef.current) {
+        // Instant jump, no slide: this is the same place, re-paginated.
+        // Keep the original anchor (don't recapture from the restored
+        // page) so toggling fullscreen back lands exactly where we were.
+        skipNextAnchorCaptureRef.current = true;
+        setDisableTransition(true);
+        setPage(restored);
+      }
+      return;
+    }
+
+    if (skipNextAnchorCaptureRef.current) {
+      skipNextAnchorCaptureRef.current = false;
+      return;
+    }
+    const sentence = firstSentenceOnCurrentPage();
+    if (sentence !== null) {
+      anchorRef.current = { sentence, contentKey };
+    }
+  }, [
+    viewportSize,
+    fontKey,
+    currentPage,
+    contentKey,
+    pageWidth,
+    getSentencePage,
+    firstSentenceOnCurrentPage,
+    setPage,
+  ]);
+
+  // Re-pagination changes the chapter's page count even when the current
+  // page number doesn't move; keep the parent's page info (next-button
+  // state, progress fraction) in sync. Chapter changes are excluded —
+  // navigation already reports those.
+  const prevPageCountRef = useRef<{ contentKey: string; pageCount: number } | null>(null);
+  useLayoutEffect(() => {
+    const prev = prevPageCountRef.current;
+    prevPageCountRef.current = { contentKey, pageCount };
+    if (prev && prev.contentKey === contentKey && prev.pageCount !== pageCount) {
+      onPageChange(currentPageRef.current, pageCount);
+    }
+  }, [pageCount, contentKey, onPageChange]);
 
   const animateTurn = useCallback(
     (direction: 1 | -1, nextPageIndex?: number) => {
@@ -255,19 +344,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(function
       },
       getPageCount: () => pageCountRef.current,
       getCurrentPage: () => currentPageRef.current,
-      getFirstSentenceOnPage: () => {
-        const columns = columnsRef.current;
-        if (!columns || pageWidth === 0) return 0;
-        const els = columns.querySelectorAll<HTMLElement>("[data-sentence-index]");
-        for (let i = 0; i < els.length; i++) {
-          const el = els[i];
-          const page = Math.floor(el.offsetLeft / pageWidth);
-          if (page === currentPageRef.current) {
-            return Number(el.getAttribute("data-sentence-index"));
-          }
-        }
-        return 0;
-      },
+      getFirstSentenceOnPage: () => firstSentenceOnCurrentPage() ?? 0,
       getActivePageText: () => {
         const columns = columnsRef.current;
         if (!columns || pageWidth === 0) return "";
@@ -295,7 +372,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(function
         return text.trim();
       },
     }),
-    [animateTurn, getSentencePage, setPage, pageWidth]
+    [animateTurn, getSentencePage, setPage, pageWidth, firstSentenceOnCurrentPage]
   );
 
   // Apply saved highlights as translucent background colors.
